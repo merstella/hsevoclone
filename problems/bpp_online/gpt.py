@@ -1,8 +1,5 @@
+import numpy as np
+
 def priority_v2(item, bins_remain_cap):
-    priority = []
-    for cap in bins_remain_cap:
-        if cap >= item:
-            priority.append(item / (cap + 1))
-        else:
-            priority.append(float('-inf'))
+    priority = np.exp([item / (cap + 1) for cap in bins_remain_cap])
     return priority

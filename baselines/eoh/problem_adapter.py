@@ -2,9 +2,10 @@ import logging
 import os
 import subprocess
 import re
+import sys
 
 from baselines.eoh.gls_tsp_adapt.gls_tsp_eval import Sandbox
-from utils.utils import block_until_running, file_to_string, filter_traceback
+from utils.utils import file_to_string, filter_traceback
 
 class Prompts:
     def __init__(self, problem_cfg, root_dir:str):
@@ -109,21 +110,93 @@ class Problem:
         individual["traceback_msg"] = traceback_msg
         return individual
 
+    def _finalize_individual_from_stdout(self, population: list[dict], response_id: int, stdout_str: str) -> None:
+        """Parse evaluator stdout and update the individual in-place."""
+        individual = population[response_id]
+        traceback_msg = filter_traceback(stdout_str)
+
+        if traceback_msg:
+            population[response_id] = self.mark_invalid_individual(individual, traceback_msg)
+            logging.error(f"Traceback for response_id {response_id}: {traceback_msg}")
+        else:
+            try:
+                individual["obj"] = float(stdout_str.split('\n')[-2])
+                assert individual["obj"] > 0, "Objective value <= 0 is not supported."
+                if self.obj_type == "max":
+                    individual["obj"] = -individual["obj"]
+                individual["exec_success"] = True
+            except Exception as e:
+                population[response_id] = self.mark_invalid_individual(
+                    individual, "Invalid stdout / objective value!"
+                )
+                logging.error(f"Error processing objective for response_id {response_id}: {e}")
+
+        logging.info(
+            f"Iteration {self.iteration}, response_id {response_id}: Objective value: "
+            f"{population[response_id].get('obj')}"
+        )
+
+    def _evaluate_file_based_individual(self, population: list[dict], response_id: int) -> None:
+        """Evaluate one candidate in isolation.
+
+        File-based evaluators import `problems/<problem>/gpt.py`. Running multiple
+        subprocesses at once causes candidates to overwrite each other's `gpt.py`
+        before the import happens, so these evaluations must be serialized.
+        """
+        individual = population[response_id]
+        stdout_filepath = individual["stdout_filepath"]
+        file_path = (
+            f'{self.root_dir}/problems/{self.problem}/eval.py'
+            if self.problem_type != "black_box"
+            else f'{self.root_dir}/problems/{self.problem}/eval_black_box.py'
+        )
+
+        try:
+            with open(self.output_file, 'w') as file:
+                file.writelines(individual["code"] + '\n')
+
+            with open(stdout_filepath, 'w') as f:
+                subprocess.run(
+                    [sys.executable, '-u', file_path, f'{self.problem_size}', self.root_dir, "train"],
+                    stdout=f,
+                    stderr=f,
+                    timeout=self.config.timeout,
+                    check=False,
+                )
+        except subprocess.TimeoutExpired as e:
+            logging.error(f"Timeout for response_id {response_id}: {e}")
+            population[response_id] = self.mark_invalid_individual(population[response_id], str(e))
+            return
+        except Exception as e:
+            logging.error(f"Error for response_id {response_id}: {e}")
+            population[response_id] = self.mark_invalid_individual(individual, str(e))
+            return
+
+        try:
+            with open(stdout_filepath, 'r') as f:
+                stdout_str = f.read()
+            self._finalize_individual_from_stdout(population, response_id, stdout_str)
+        except Exception as e:
+            logging.error(f"Failed to read stdout for response_id {response_id}: {e}")
+            population[response_id] = self.mark_invalid_individual(individual, "Failed to read stdout")
+
 
     def batch_evaluate(self, codes: list[str], iteration: int) -> list[dict]:
         """
-        Evaluate population by running code in parallel and computing objective values and fitness.
+        Evaluate population and compute objective values.
+
+        For file-based problems we evaluate candidates sequentially because they
+        all import the same `gpt.py` path, which would otherwise create a race
+        condition across subprocesses.
         """
         self.iteration = iteration
         population = [self.response_to_individual(resp, index) for index, resp in enumerate(codes)]
-        inner_runs = []
 
         for response_id, individual in enumerate(population):
             runid = hash(individual["code"])
 
             if individual["code"] is None:
                 population[response_id] = self.mark_invalid_individual(individual, "Invalid response!")
-                inner_runs.append(None)
                 continue
 
             logging.info(f"Iteration {self.iteration}: Running Code {runid}")
@@ -132,19 +205,7 @@ class Problem:
                 logging.debug(f"Iteration {self.iteration}: Processing Code Run {runid}")
 
                 if self.problem != 'tsp_gls':
-                    with open(self.output_file, 'w') as file:
-                        file.writelines(individual["code"] + '\n')
-
-                    stdout_filepath = individual["stdout_filepath"]
-                    file_path = f'{self.root_dir}/problems/{self.problem}/eval.py' if self.problem_type != "black_box" else f'{self.root_dir}/problems/{self.problem}/eval_black_box.py'
-
-                    with open(stdout_filepath, 'w') as f:
-                        process = subprocess.Popen(
-                            ['python', '-u', file_path, f'{self.problem_size}', self.root_dir, "train"], stdout=f,
-                            stderr=f)
-
-                    block_until_running(stdout_filepath, log_status=True)
-                    inner_runs.append(process)
+                    self._evaluate_file_based_individual(population, response_id)
 
                 else:
                     # Special case handling for tsp_gls
@@ -154,80 +215,13 @@ class Problem:
                     if not run_ok:
                         raise RuntimeError("Sandbox execution failed")
 
-                    # Assuming `result` contains the output that you would otherwise read from the stdout file
                     stdout_str = result
                     individual["stdout_filepath"] = "Sandbox Execution"
-
-                    # Process the result directly, similar to how it's done after reading the stdout file
-                    traceback_msg = filter_traceback(stdout_str)
-
-                    if not traceback_msg:
-                        try:
-                            individual["obj"] = float(stdout_str.split('\n')[-2])
-                            assert individual["obj"] > 0, "Objective value <= 0 is not supported."
-                            if self.obj_type == "max":
-                                individual["obj"] = -individual["obj"]
-                            individual["exec_success"] = True
-                        except Exception as e:
-                            population[response_id] = self.mark_invalid_individual(individual,
-                                                                                   "Invalid stdout / objective value!")
-                            logging.error(f"Error processing objective for response_id {response_id}: {e}")
-                    else:
-                        population[response_id] = self.mark_invalid_individual(individual, traceback_msg)
-                        logging.error(f"Traceback for response_id {response_id}: {traceback_msg}")
-
-                    logging.info(
-                        f"Iteration {self.iteration}, response_id {response_id}: Objective value: {individual.get('obj')}")
-                    inner_runs.append(None)  # No process to manage for Sandbox
+                    self._finalize_individual_from_stdout(population, response_id, stdout_str)
 
             except Exception as e:
                 logging.error(f"Error for response_id {response_id}: {e}")
                 population[response_id] = self.mark_invalid_individual(individual, str(e))
-                inner_runs.append(None)
                 continue
-
-        # Wait for all processes to finish and collect results for non-Sandbox evaluations
-        for response_id, process in enumerate(inner_runs):
-            if process is None:
-                continue
-
-            try:
-                process.communicate(timeout=self.config.timeout)
-            except subprocess.TimeoutExpired as e:
-                logging.error(f"Timeout for response_id {response_id}: {e}")
-                population[response_id] = self.mark_invalid_individual(population[response_id], str(e))
-                process.kill()
-                continue
-
-            individual = population[response_id]
-            stdout_filepath = individual["stdout_filepath"]
-
-            try:
-                with open(stdout_filepath, 'r') as f:
-                    stdout_str = f.read()
-
-                traceback_msg = filter_traceback(stdout_str)
-
-                if not traceback_msg:  # If execution has no error
-                    try:
-                        individual["obj"] = float(stdout_str.split('\n')[-2])
-                        assert individual["obj"] > 0, "Objective value <= 0 is not supported."
-                        if self.obj_type == "max":
-                            individual["obj"] = -individual["obj"]
-                        individual["exec_success"] = True
-                    except Exception as e:
-                        population[response_id] = self.mark_invalid_individual(individual,
-                                                                               "Invalid stdout / objective value!")
-                        logging.error(f"Error processing objective for response_id {response_id}: {e}")
-                else:
-                    population[response_id] = self.mark_invalid_individual(individual, traceback_msg)
-                    logging.error(f"Traceback for response_id {response_id}: {traceback_msg}")
-
-                logging.info(
-                    f"Iteration {self.iteration}, response_id {response_id}: Objective value: {individual.get('obj')}")
-
-            except Exception as e:
-                logging.error(f"Failed to read stdout for response_id {response_id}: {e}")
-                population[response_id] = self.mark_invalid_individual(individual, "Failed to read stdout")
 
         return [indiv.get("obj") for indiv in population]
