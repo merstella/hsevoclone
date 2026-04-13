@@ -1,0 +1,6 @@
+provider: groq
+model: groq/llama-3.3-70b-versatile
+temperature: 1
+# Groq's OpenAI-compatible API is fast but can hit rate limits under aggressive
+# parallel fan-out, so keep a conservative default.
+llm_max_workers: 4

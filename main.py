@@ -14,6 +14,11 @@ def main(cfg):
     # Set logging level
     logging.info(f"Workspace: {workspace_dir}")
     logging.info(f"Project Root: {ROOT_DIR}")
+    if hasattr(cfg, "llm_max_workers") and cfg.llm_max_workers is not None:
+        os.environ["HSEVO_LLM_MAX_WORKERS"] = str(cfg.llm_max_workers)
+        logging.info(f"Using HSEVO_LLM_MAX_WORKERS={cfg.llm_max_workers}")
+    if hasattr(cfg, "provider"):
+        logging.info(f"Using LLM Provider: {cfg.provider}")
     logging.info(f"Using LLM: {cfg.model}")
     logging.info(f"Using Algorithm: {cfg.algorithm}")
 

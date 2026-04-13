@@ -1,0 +1,4 @@
+provider: openai
+model: openai/gpt-4o-mini-2024-07-18
+temperature: 1
+llm_max_workers: null

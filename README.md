@@ -85,11 +85,25 @@ SWDI captures diversity at specific points, while CDI aggregates it over time. T
 
 2. **Set your LLM API key** corresponding to the chosen LLM provider. More details are available at [litellm.ai docs](https://docs.litellm.ai/docs/providers). 
 
+   Examples:
+
+   ```bash
+   export OPENAI_API_KEY=...
+   # or
+   export GROQ_API_KEY=...
+   ```
+
+   Built-in LLM presets live in `./cfg/llm/`:
+
+   - `llm=openai`
+   - `llm=groq`
+
 3. **Run HSEvo**:
    
    ```bash
    python main.py \
        algorithm=... \
+       llm=... \
        problem=... \
        model=... \
        temperature=... \
@@ -105,9 +119,21 @@ SWDI captures diversity at specific points, while CDI aggregates it over time. T
        max_iter=...
    ```
 
+   Provider examples:
+
+   ```bash
+   # OpenAI
+   python main.py algorithm=eoh llm=openai problem=bpp_online
+
+   # Groq
+   python main.py algorithm=eoh llm=groq problem=bpp_online
+   ```
+
 Where:
    - **algorithm**: The chosen algorithm `["hsevo", "reevo", "eoh", "reevo-hs", "reevo-rf"]` (`reevo-hs` is `reevo` enhanced with harmony search, `reevo-rf` is `reevo` where short-term & long-term reflection are replaced by flash reflection; Read our paper for detailed information.)
+   - **llm**: Optional Hydra preset in `cfg/llm/` for provider-specific defaults like model id and safe concurrency.
    - **model**: The LLM model name used to generate heuristics. See all model support at [litellm.ai docs](https://docs.litellm.ai/docs/providers).
+     - For Groq, prefer explicit LiteLLM provider-prefixed model ids such as `groq/llama-3.3-70b-versatile`.
    - **temperature**: The temperature for the LLM’s text generation.  
    - **max_fe**: The maximum number of function evaluations for LLM-EPS framework.  
    - **timeout**: The time budget (in seconds) for evaluating a single heuristic.  
@@ -126,12 +152,17 @@ Harmony search params:
 
 Check out `./cfg/` for more information.
 
+   Optional runtime controls:
+
+   - `HSEVO_LLM_MAX_WORKERS`: Caps concurrent LiteLLM requests. This is useful for providers with stricter rate limits, including Groq.
+   - `llm=groq` automatically sets `llm_max_workers=4`. You can still override it, e.g. `llm_max_workers=2`.
+
    **Example**:
 
    ```bash
    python main.py \
        algorithm=hsevo \
-       model=openai/gpt-4o-mini-2024-07-18 \
+       llm=openai \
        problem=bpp_online \
        init_pop_size=30 \
        max_fe=450

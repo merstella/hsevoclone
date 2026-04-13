@@ -12,6 +12,41 @@ def file_to_string(filename):
         return file.read()
 
 
+def get_model_provider(model: str) -> str | None:
+    """Infer the LiteLLM provider prefix from a model string when present."""
+    if not model or "/" not in model:
+        return None
+    return model.split("/", 1)[0].lower()
+
+
+def provider_supports_native_n(model: str) -> bool:
+    """Return whether a provider can safely use chat completion `n > 1`.
+
+    Groq's OpenAI-compatible API only supports `n=1`, so we emulate `n > 1`
+    client-side by issuing repeated `n=1` calls.
+    """
+    provider = get_model_provider(model)
+    return provider not in {"groq"}
+
+
+def get_llm_max_workers(model: str) -> int:
+    """Choose a conservative worker count that can be overridden by env."""
+    env_value = os.getenv("HSEVO_LLM_MAX_WORKERS")
+    if env_value:
+        try:
+            return max(1, int(env_value))
+        except ValueError:
+            logging.warning("Ignoring invalid HSEVO_LLM_MAX_WORKERS=%r", env_value)
+
+    cpu_workers = os.cpu_count() or 1
+    provider = get_model_provider(model)
+    if provider == "groq":
+        # Groq is fast enough that moderate fan-out is usually sufficient, and
+        # lower concurrency avoids hitting account-level rate limits too easily.
+        return min(8, cpu_workers)
+    return cpu_workers
+
+
 def filter_traceback(s):
     lines = s.split('\n')
     filtered_lines = []
@@ -77,16 +112,18 @@ def multi_chat_completion(messages_list: list[list[dict]], n, model, temperature
         print(messages_list)
         raise IndexError("Something is wrong.")
 
-    if len(messages_list) > 1:
-        assert n == 1, "Currently, only n=1 is supported for multi-chat completion."
+    if n < 1:
+        raise ValueError("n must be >= 1.")
 
-    num_workers = os.cpu_count()
-    if "gpt" not in model:
-        # Transform messages if n > 1
-        messages_list *= n
+    use_native_n = n == 1 or (len(messages_list) == 1 and provider_supports_native_n(model))
+    if not use_native_n:
+        expanded_messages_list = []
+        for messages in messages_list:
+            expanded_messages_list.extend([messages] * n)
+        messages_list = expanded_messages_list
         n = 1
-        num_workers = 2
 
+    num_workers = get_llm_max_workers(model)
     with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
         args = [(n, messages, model, temperature) for messages in messages_list]
         choices = executor.map(lambda p: chat_completion(*p), args)
@@ -100,9 +137,9 @@ def multi_chat_completion(messages_list: list[list[dict]], n, model, temperature
 
 def chat_completion(n: int, messages: list[dict], model: str, temperature: float) -> list[dict]:
     """
-    Generate n responses using OpenAI Chat Completions API
+    Generate n responses using LiteLLM's chat completion interface.
     """
-
+    response_cur = None
     for attempt in range(30):
         try:
             response_cur = completion(model=model, messages=messages, temperature=temperature, n=n)
